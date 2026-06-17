@@ -1163,7 +1163,7 @@ Module SNMP
 		Next
 	EndProcedure
 	
-	
+
 	; EncodeASN1_Integer: Builds a complete ASN.1 INTEGER TLV from a PureBasic integer.
 	; It writes a minimal positive big-endian value and pads with zero when the sign bit would be set.
 	; Inputs:
@@ -1227,6 +1227,33 @@ Module SNMP
 		ProcedureReturn *buf
 	EndProcedure
 	
+
+	; EncodeASN1_AsciiOctetString: Encodes a PureBasic string as an ASCII ASN.1 OCTET STRING.
+	; It converts the input string with Ascii(), computes the byte length without the terminating zero,
+	; delegates the TLV construction to EncodeASN1_OctetString(), and frees the temporary ASCII buffer.
+	; This helper prevents unsafe use of PureBasic string memory as raw binary data.
+	; Inputs:
+	; - str$: input PureBasic string.
+	; Outputs: no output parameter.
+	; Returns: ASN1Buffer pointer containing an OCTET STRING TLV, or 0 on conversion/allocation failure.
+	Procedure.i EncodeASN1_AsciiOctetString(str$)
+		Protected *ascii
+		Protected byteLen.i
+		Protected *buf.ASN1Buffer
+		
+		*ascii = Ascii(str$)
+		If *ascii = 0
+			ProcedureReturn 0
+		EndIf
+		
+		byteLen = MemorySize(*ascii) - 1
+		*buf = EncodeASN1_OctetString(*ascii, byteLen)
+		
+		FreeMemory(*ascii)
+		
+		ProcedureReturn *buf
+	EndProcedure
+
 	
 	; EncodeASN1_Null: Builds the ASN.1 NULL TLV used as GET-like VarBind placeholder values.
 	; The encoded value length is always zero.
@@ -1734,26 +1761,6 @@ Module SNMP
 
 
 	;-=== Miscellaneous internals ===
-	
-	; ConvertStringToAsciiBin: Converts a PureBasic string to byte-per-character ASCII storage.
-	; This avoids sending PureBasic Unicode memory when SNMP requires raw ASCII bytes.
-	; Inputs:
-	; - str$: input value.
-	; Outputs: no output parameter.
-	; Returns: ASCII byte string with one byte per source character.
-	Procedure.s ConvertStringToAsciiBin(str$)
-
-		Protected out$ = Space(Len(str$))
-		Protected i
-
-		; Process each item in sequence.
-		For i = 0 To Len(str$) - 1
-			PokeA(@out$ + i, Asc(Mid(str$, i + 1, 1)) & $FF)
-		Next
-
-		ProcedureReturn out$
-	EndProcedure
-	
 	
 	; HexStringToBinBuffer: Converts hexadecimal text to an allocated binary buffer.
 	; It strips whitespace, pads odd-length input with a leading zero, and returns the byte length.
@@ -3791,8 +3798,7 @@ Module SNMP
 		Protected *usmEngineID.ASN1Buffer = EncodeASN1_OctetString(*engineBin, engineLen)
 		Protected *usmBoots.ASN1Buffer = EncodeASN1_Integer(*sess\engineBoots)
 		Protected *usmTime.ASN1Buffer  = EncodeASN1_Integer(*sess\engineTime)
-		Protected userAscii$ = ConvertStringToAsciiBin(*sess\securityName)
-		Protected *usmUser.ASN1Buffer = EncodeASN1_OctetString(@userAscii$, Len(userAscii$))
+		Protected *usmUser.ASN1Buffer = EncodeASN1_AsciiOctetString(*sess\securityName)
 
 		Protected *usmAuth.ASN1Buffer
 		Protected *usmPriv.ASN1Buffer
@@ -4591,30 +4597,37 @@ Module SNMP
 	; Returns: 1 when authParameters is filled with the HMAC; 0 on key derivation, HMAC, or field lookup failure.
 	Procedure.i SNMPv3_ApplyAuthNoPriv(*sess.SNMPSession, *msg.ASN1Buffer)
 
-		Protected authAscii$ = ConvertStringToAsciiBin(*sess\authPassword)
-		; Reject invalid length or failed-operation states.
-		If Len(authAscii$) <= 0
-			; Return failure for the current path.
+		Protected *authAscii = Ascii(*sess\authPassword)
+		If *authAscii = 0
+			ProcedureReturn 0
+		EndIf
+		
+		Protected authenLen.i = MemorySize(*authAscii) - 1
+		If authenLen <= 0
+			FreeMemory(*authAscii)
 			ProcedureReturn 0
 		EndIf
 
 		Protected engineLen.i
 		Protected *engineBin = HexStringToBinBuffer(*sess\engineID, @engineLen)
 		If *engineBin = 0
+			FreeMemory(*authAscii)
 			ProcedureReturn 0
 		EndIf
 
 		; Allocate temporary memory owned by this procedure.
 		Protected *authKey = AllocateMemory(*sess\authKeyLen)
-		If CRYPTO_PasswordToKey(*sess\authProtocol, @authAscii$, Len(authAscii$), *engineBin, engineLen, *authKey) = 0
+		If CRYPTO_PasswordToKey(*sess\authProtocol, *authAscii, authenLen, *engineBin, engineLen, *authKey) = 0
 			; Release temporary memory on this path.
 			FreeMemory(*engineBin)
 			FreeMemory(*authKey)
+			FreeMemory(*authAscii)
 			; Return failure for the current path.
 			ProcedureReturn 0
 		EndIf
 
 		; Release temporary memory on this path.
+		FreeMemory(*authAscii)
 		FreeMemory(*engineBin)
 
 		Protected authOff.INTEGER, authLen.INTEGER
@@ -4674,18 +4687,37 @@ Module SNMP
 	; Returns: ASN1Buffer pointer containing encrypted and authenticated SNMPv3 message; 0 on crypto/encoding failure.
 	Procedure.i SNMPv3_ApplyAuthPriv(*sess.SNMPSession, *tx.SNMPTransaction, *scopedPDU.ASN1Buffer)
 
-		Protected authAscii$ = ConvertStringToAsciiBin(*sess\authPassword)
-		Protected privAscii$ = ConvertStringToAsciiBin(*sess\privPassword)
-
-		; Reject invalid length or failed-operation states.
-		If Len(authAscii$) <= 0 Or Len(privAscii$) <= 0
-			; Return failure for the current path.
+		Protected *authAscii = Ascii(*sess\authPassword)
+		If *authAscii = 0
 			ProcedureReturn 0
 		EndIf
+		
+		Protected authenLen.i = MemorySize(*authAscii) - 1
+		If authenLen <= 0
+			FreeMemory(*authAscii)
+			ProcedureReturn 0
+		EndIf
+
+		Protected *privAscii = Ascii(*sess\privPassword)
+		If *privAscii = 0
+			FreeMemory(*authAscii)
+			ProcedureReturn 0
+		EndIf
+		
+		Protected privLen.i = MemorySize(*privAscii) - 1
+		If privLen <= 0
+			FreeMemory(*authAscii)
+			FreeMemory(*privAscii)
+			ProcedureReturn 0
+		EndIf
+
+
 
 		Protected engineLen.i
 		Protected *engineBin = HexStringToBinBuffer(*sess\engineID, @engineLen)
 		If *engineBin = 0
+			FreeMemory(*authAscii)
+			FreeMemory(*privAscii)
 			ProcedureReturn 0
 		EndIf
 
@@ -4694,6 +4726,8 @@ Module SNMP
 				Debug "DES requested but legacy provider unavailable"
 				; Release temporary memory on this path.
 				FreeMemory(*engineBin)
+				FreeMemory(*authAscii)
+				FreeMemory(*privAscii)
 				; Return failure for the current path.
 				ProcedureReturn 0
 			EndIf
@@ -4709,8 +4743,10 @@ Module SNMP
 		; Allocate temporary memory owned by this procedure.
 		*authKey = AllocateMemory(*sess\authKeyLen)
 		; Derive the localized key from password and engineID.
-		If CRYPTO_PasswordToKey(*sess\authProtocol, @authAscii$, Len(authAscii$), *engineBin, engineLen, *authKey) = 0
+		If CRYPTO_PasswordToKey(*sess\authProtocol, *authAscii, authenLen, *engineBin, engineLen, *authKey) = 0
 			; Release temporary memory on this path.
+			FreeMemory(*authAscii)
+			FreeMemory(*privAscii)
 			FreeMemory(*engineBin)
 			FreeMemory(*authKey)
 			; Return failure for the current path.
@@ -4720,8 +4756,10 @@ Module SNMP
 		; Allocate temporary memory owned by this procedure.
 		*privKey = AllocateMemory(*sess\authKeyLen)
 		; Derive the localized key from password and engineID.
-		If CRYPTO_PasswordToKey(*sess\authProtocol, @privAscii$, Len(privAscii$), *engineBin, engineLen, *privKey) = 0
+		If CRYPTO_PasswordToKey(*sess\authProtocol, *privAscii, privLen, *engineBin, engineLen, *privKey) = 0
 			; Release temporary memory on this path.
+			FreeMemory(*authAscii)
+			FreeMemory(*privAscii)
 			FreeMemory(*engineBin)
 			FreeMemory(*privKey)
 			FreeMemory(*authKey)
@@ -4730,6 +4768,8 @@ Module SNMP
 		EndIf
 
 		; Release temporary memory on this path.
+		FreeMemory(*authAscii)
+		FreeMemory(*privAscii)
 		FreeMemory(*engineBin)
 
 		Protected *cipherBuf
@@ -5080,8 +5120,7 @@ Module SNMP
 
 		Protected i
 		Protected *version.ASN1Buffer = EncodeASN1_Integer(*sess\version)
-		Protected commAscii$ = ConvertStringToAsciiBin(*sess\community)
-		Protected *community.ASN1Buffer = EncodeASN1_OctetString(@commAscii$, Len(commAscii$))
+		Protected *community.ASN1Buffer = EncodeASN1_AsciiOctetString(*sess\community)
 
 		Dim varbinds.i(ArraySize(oidList()))
 		; Process each item in sequence.
@@ -5286,13 +5325,22 @@ Module SNMP
 			ProcedureReturn 0
 		EndIf
 
-		Protected privAscii$ = ConvertStringToAsciiBin(*sess\privPassword)
-		; Reject invalid length or failed-operation states.
-		If Len(privAscii$) <= 0
+		Protected *privAscii = Ascii(*sess\privPassword)
+		If *privAscii = 0
 			; Release temporary memory on this path.
 			FreeMemory(*engineBin)
 			If *salt : FreeMemory(*salt) : EndIf
 			; Return failure for the current path.
+			ProcedureReturn 0
+		EndIf
+		
+		Protected privLen.i = MemorySize(*privAscii) - 1
+		If privLen <= 0
+			; Release temporary memory on this path.
+			FreeMemory(*engineBin)
+			If *salt : FreeMemory(*salt) : EndIf
+			; Return failure for the current path.
+			FreeMemory(*privAscii)
 			ProcedureReturn 0
 		EndIf
 
@@ -5301,20 +5349,24 @@ Module SNMP
 		If *privKey = 0
 			; Release temporary memory on this path.
 			FreeMemory(*engineBin)
+			FreeMemory(*privAscii)
 			If *salt : FreeMemory(*salt) : EndIf
 			; Return failure for the current path.
 			ProcedureReturn 0
 		EndIf
 
 		; Derive the localized key from password and engineID.
-		If CRYPTO_PasswordToKey(*sess\authProtocol, @privAscii$, Len(privAscii$), *engineBin, engineLen, *privKey) = 0
+		If CRYPTO_PasswordToKey(*sess\authProtocol, *privAscii, privLen, *engineBin, engineLen, *privKey) = 0
 			; Release temporary memory on this path.
 			FreeMemory(*engineBin)
 			FreeMemory(*privKey)
+			FreeMemory(*privAscii)
 			If *salt : FreeMemory(*salt) : EndIf
 			; Return failure for the current path.
 			ProcedureReturn 0
 		EndIf
+
+		FreeMemory(*privAscii)
 
 		; Allocate temporary memory owned by this procedure.
 		Protected *msgCopy = AllocateMemory(msgLen)
@@ -5343,15 +5395,26 @@ Module SNMP
 		; Clear or initialize a raw byte range.
 		FillMemory(*msgCopy + usm\authParametersOffset, usm\authParametersLen, 0)
 
-		Protected authAscii$ = ConvertStringToAsciiBin(*sess\authPassword)
-		; Reject invalid length or failed-operation states.
-		If Len(authAscii$) <= 0
+		Protected *authAscii = Ascii(*sess\authPassword)
+		If *authAscii = 0
 			; Release temporary memory on this path.
 			FreeMemory(*engineBin)
 			FreeMemory(*msgCopy)
 			FreeMemory(*privKey)
 			If *salt : FreeMemory(*salt) : EndIf
 			; Return failure for the current path.
+			ProcedureReturn 0
+		EndIf
+		
+		Protected authLen.i = MemorySize(*authAscii) - 1
+		If authLen <= 0
+			; Release temporary memory on this path.
+			FreeMemory(*engineBin)
+			FreeMemory(*msgCopy)
+			FreeMemory(*privKey)
+			If *salt : FreeMemory(*salt) : EndIf
+			; Return failure for the current path.
+			FreeMemory(*authAscii)
 			ProcedureReturn 0
 		EndIf
 
@@ -5362,23 +5425,26 @@ Module SNMP
 			FreeMemory(*engineBin)
 			FreeMemory(*msgCopy)
 			FreeMemory(*privKey)
+			FreeMemory(*authAscii)
 			If *salt : FreeMemory(*salt) : EndIf
 			; Return failure for the current path.
 			ProcedureReturn 0
 		EndIf
 
 		; Derive the localized key from password and engineID.
-		If CRYPTO_PasswordToKey(*sess\authProtocol, @authAscii$, Len(authAscii$), *engineBin, engineLen, *authKey) = 0
+		If CRYPTO_PasswordToKey(*sess\authProtocol, *authAscii, authLen, *engineBin, engineLen, *authKey) = 0
 			; Release temporary memory on this path.
 			FreeMemory(*authKey)
 			FreeMemory(*msgCopy)
 			FreeMemory(*privKey)
+			FreeMemory(*authAscii)
 			If *salt : FreeMemory(*salt) : EndIf
 			; Return failure for the current path.
 			ProcedureReturn 0
 		EndIf
 
 		; Release temporary memory on this path.
+		FreeMemory(*authAscii)
 		FreeMemory(*engineBin)
 
 		; Allocate temporary memory owned by this procedure.
@@ -5567,12 +5633,20 @@ Module SNMP
 		; Clear or initialize a raw byte range.
 		FillMemory(*msgCopy + authOff\i, authLen\i, 0)
 
-		Protected authAscii$ = ConvertStringToAsciiBin(*sess\authPassword)
-		; Reject invalid length or failed-operation states.
-		If Len(authAscii$) <= 0
+		Protected *authAscii = Ascii(*sess\authPassword)
+		If *authAscii = 0
 			; Release temporary memory on this path.
 			FreeMemory(*msgCopy)
 			; Return failure for the current path.
+			ProcedureReturn 0
+		EndIf
+		
+		Protected authenLen.i = MemorySize(*authAscii) - 1
+		If authenLen <= 0
+			; Release temporary memory on this path.
+			FreeMemory(*msgCopy)
+			; Return failure for the current path.
+			FreeMemory(*authAscii)
 			ProcedureReturn 0
 		EndIf
 
@@ -5581,22 +5655,25 @@ Module SNMP
 		If *engineBin = 0
 			; Release temporary memory on this path.
 			FreeMemory(*msgCopy)
+			FreeMemory(*authAscii)
 			; Return failure for the current path.
 			ProcedureReturn 0
 		EndIf
 
 		; Allocate temporary memory owned by this procedure.
 		Protected *authKey = AllocateMemory(*sess\authKeyLen)
-		If CRYPTO_PasswordToKey(*sess\authProtocol, @authAscii$, Len(authAscii$), *engineBin, engineLen, *authKey) = 0
+		If CRYPTO_PasswordToKey(*sess\authProtocol, *authAscii, authenLen, *engineBin, engineLen, *authKey) = 0
 			; Release temporary memory on this path.
 			FreeMemory(*engineBin)
 			FreeMemory(*authKey)
 			FreeMemory(*msgCopy)
+			FreeMemory(*authAscii)
 			; Return failure for the current path.
 			ProcedureReturn 0
 		EndIf
 
 		; Release temporary memory on this path.
+		FreeMemory(*authAscii)
 		FreeMemory(*engineBin)
 
 		; Allocate temporary memory owned by this procedure.
@@ -8720,93 +8797,6 @@ Module SNMP
 	; - value.s: string value provided by caller or returned by lookup.
 	; Outputs: no output parameter.
 	; Returns: #True when the SET item is appended; #False on invalid handle, OID, value type, or MIB metadata.
-; 	Procedure.i SNMP_Set_AddAuto(setHandle.i, oid.s, value.s)
-; 
-; 		If Not g_MIB_Initialized
-; 			Debug "SNMP_Set_AddAuto: MIB not initialized. Call SNMP_Mib_Init() first."
-; 			; Return #False for failed validation.
-; 			ProcedureReturn #False
-; 		EndIf
-; 
-; 		Protected *set.SNMP_SetBuilder = setHandle
-; 		If *set = 0
-; 			Debug "SNMP_Set_AddAuto: invalid set handle"
-; 			ProcedureReturn #False
-; 		EndIf
-; 
-; 		If Not MIB_KnowsOID(oid)
-; 			Debug "SNMP_Set_AddAuto: unknown OID " + oid
-; 			ProcedureReturn #False
-; 		EndIf
-; 
-; 		Protected *n.MIB_Node = MIB_GetNodeByOID(oid)
-; 		If *n = 0
-; 			Debug "SNMP_Set_AddAuto: MIB node not found"
-; 			ProcedureReturn #False
-; 		EndIf
-; 
-; 		If LCase(*n\access) <> "read-write" And LCase(*n\access) <> "read-create"
-; 			Debug "SNMP_Set_AddAuto: OID not writable: " + oid
-; 			ProcedureReturn #False
-; 		EndIf
-; 
-; 		Protected asnType = *n\asnType
-; 		; Reject invalid length or failed-operation states.
-; 		If asnType <= 0
-; 
-; 			Debug "name="+*n\name
-; 			Debug "textualConvention="+*n\textualConvention
-; 			Debug "asnType="+*n\asnType
-; 			Debug "SNMP_Set_AddAuto: unknown ASN type for " + oid
-; 			; Return #False for failed validation.
-; 			ProcedureReturn #False
-; 		EndIf
-; 
-; 		Protected encodedValue.s = value
-; 
-; 		; Choose the protocol or type-specific branch.
-; 		Select *n\textualConvention
-; 
-; 			Case "TruthValue"
-; 				Select LCase(value)
-; 					Case "true", "1", "yes", "on"
-; 						encodedValue = "1"
-; 					Case "false", "0", "no", "off"
-; 						encodedValue = "2"
-; 					Default
-; 						Debug "SNMP_Set_AddAuto: invalid TruthValue " + value
-; 						; Return #False for failed validation.
-; 						ProcedureReturn #False
-; 				EndSelect
-; 
-; 			Case "TimeTicks"
-; 				If Val(value) < 0
-; 					Debug "SNMP_Set_AddAuto: invalid TimeTicks value"
-; 					ProcedureReturn #False
-; 				EndIf
-; 				encodedValue = value
-; 
-; 			Case "PhysAddress"
-; 				ProcedureReturn SNMP_Set_Add(*set, oid, #SNMP_TYPE_HEXSTRING, value)
-; 
-; 			Case "DisplayString"
-; 				encodedValue = value
-; 
-; 			Default
-; 				encodedValue = value
-; 
-; 		EndSelect
-; 
-; 		Protected valueType = SNMP_ASNToValueType(asnType)
-; 		If valueType < 0
-; 			Debug "SNMP_Set_AddAuto: unable to convert ASN type to API type for " + oid
-; 			ProcedureReturn #False
-; 		EndIf
-; 
-; 		ProcedureReturn SNMP_Set_Add(*set, oid, valueType, encodedValue)
-; 
-; 	EndProcedure
-	
 	Procedure.i SNMP_Set_AddAuto(setHandle.i, oid.s, value.s)
 		
 		If Not g_MIB_Initialized
@@ -9622,7 +9612,8 @@ Module SNMP
 EndModule
 
 ; IDE Options = PureBasic 6.30 (Windows - x64)
-; CursorPosition = 8
-; Folding = JAAAAAAAg8t-PAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAw-BAAAAEAAAAAAAg4-8-0-8-P9-PAAAAAAQCBAkrqqqK2AA-vvfEADAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA5-fAAAAAAAAAAA5
+; CursorPosition = 3800
+; FirstLine = 1133
+; Folding = JAAAAAAAg8t-PAAAAYAAAAAAAAAAAAAAAAAAAAAAAAAAAw-BAAAAEAAAAAAAg4-8-0-8-P9-PAA5f---lQAA6+-----D-6-09jAYAAAAAAAAAAAAACAAAAAAAASAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+-DAAAAAAAAAAA-
 ; EnableXP
 ; DPIAware
